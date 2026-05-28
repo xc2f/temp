@@ -1,255 +1,250 @@
-function normalizeText(text) {
-  return String(text ?? "")
-    .replace(/\s+/g, " ")
-    .replace(/ ?：/g, "：")
-    .replace(/ ?；/g, "；")
-    .replace(/ ?，/g, "，")
-    .trim()
-}
-
-function splitKey(key) {
-  return key.split("_")
-}
-
-function stripTags(text) {
-  return normalizeText(
-    text
-      .replace(/<multiple>/g, "")
-      .replace(/<checkbox>/g, "")
-      .replace(/<input>/g, "")
-      .replace(/<\/?b>/g, "")
-  )
-}
-
-function toRichText(text) {
-  const isBold = /<b>/.test(text)
-  return [
-    {
-      text: stripTags(text),
-      ...(isBold ? { bold: true } : {}),
-    },
-  ]
-}
-
-function buildQuestionBase(questionId, questionEntries) {
-  const ordered = [...questionEntries].sort((a, b) => a.order - b.order)
-  const firstText = ordered[0]?.text ?? ""
-  const title = ordered
-    .slice(0, 2)
-    .map((entry) => ({ text: stripTags(entry.text) }))
-
-  const question = {
-    id: String(questionId),
-    questionNumber: String(questionId),
-    title,
+function convertQuestionnaire(response) {
+  const questionnaire = {
+    questionnaireId: response.questionnaireId,
+    templateNumber: response.templateNumber,
+    sections: []
   }
 
-  if (/<multiple>/.test(firstText)) {
-    question.multiple = true
-  }
+  const questionMap = new Map()
+  let currentSection = null
 
-  const inputEntry = ordered.find((entry) => /<input>/.test(entry.text))
-  if (inputEntry && ordered.length === 3) {
-    question.answerNumber = "A"
-    question.input = {
-      type: "number",
-      suffix: stripTags(inputEntry.text),
-    }
-  }
+  const parseRichText = text => {
+    const result = []
+    const regex = /<b>(.*?)<\/b>/g
+    let lastIndex = 0
+    let match
 
-  return question
-}
+    while ((match = regex.exec(text))) {
+      const before = text.slice(lastIndex, match.index)
+      if (before) result.push({ text: cleanTags(before) })
 
-function groupTextList(textList) {
-  const sections = []
-  const questions = new Map()
-  const answers = new Map()
-
-  for (const item of textList) {
-    const parts = splitKey(item.key)
-    const [kind] = parts
-
-    if (kind === "TT") {
-      sections.push({
-        sectionId: parts[1],
-        order: Number(parts[2]),
-        text: item.text,
+      result.push({
+        text: cleanTags(match[1]),
+        bold: true
       })
-      continue
+
+      lastIndex = regex.lastIndex
     }
 
-    if (kind === "QT") {
-      const questionId = parts[1]
-      const order = Number(parts[2])
-      const list = questions.get(questionId) ?? []
-      list.push({ key: item.key, order, text: item.text })
-      questions.set(questionId, list)
-      continue
+    const rest = text.slice(lastIndex)
+    if (rest) result.push({ text: cleanTags(rest) })
+
+    return result.filter(item => item.text.trim())
+  }
+
+  const cleanTags = text => {
+    return text
+      .replace(/<multiple>/g, '')
+      .replace(/<checkbox>/g, '')
+      .replace(/<input>/g, '')
+      .replace(/<b>/g, '')
+      .replace(/<\/b>/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  }
+
+  const getInputSuffix = text => {
+    const match = text.match(/<input>(.*)$/)
+    return match?.[1]?.trim() || undefined
+  }
+
+  const isOptionTitle = text => {
+    return /^<b>?[A-Z]\./.test(text) || /^[A-Z]\./.test(text)
+  }
+
+  const getOrCreateQuestion = questionNumber => {
+    if (!currentSection) return null
+
+    let question = questionMap.get(questionNumber)
+
+    if (!question) {
+      question = {
+        id: questionNumber,
+        questionNumber,
+        title: [],
+        options: []
+      }
+
+      questionMap.set(questionNumber, question)
+      currentSection.questions.push(question)
     }
 
-    if (kind === "AT") {
-      const questionId = parts[1]
-      const optionCode = parts.slice(2, -1).join("_")
-      const order = Number(parts[parts.length - 1])
-      const list = answers.get(questionId) ?? []
-      list.push({ key: item.key, optionCode, order, text: item.text })
-      answers.set(questionId, list)
+    return question
+  }
+
+  const getOrCreateOptionGroup = (question, optionLetter) => {
+    let option = question.options.find(item => item.group === optionLetter)
+
+    if (!option) {
+      option = {
+        group: optionLetter,
+        label: []
+      }
+
+      question.options.push(option)
     }
-  }
 
-  return { sections, questions, answers }
-}
-
-function buildOptions(answerEntries) {
-  const grouped = new Map()
-
-  for (const entry of answerEntries) {
-    const list = grouped.get(entry.optionCode) ?? []
-    list.push(entry)
-    grouped.set(entry.optionCode, list)
-  }
-
-  const optionGroups = [...grouped.entries()]
-    .map(([optionCode, entries]) => ({
-      optionCode,
-      entries: entries.sort((a, b) => a.order - b.order),
-      firstOrder: Math.min(...entries.map((entry) => entry.order)),
-    }))
-    .sort((a, b) => a.firstOrder - b.firstOrder)
-
-  return optionGroups
-}
-
-function buildNestedOption(group) {
-  return {
-    value: group.optionCode.replace(/_/g, ""),
-    label: [{ text: stripTags(group.entries[0].text) }],
-  }
-}
-
-function buildRegularOption(group, childGroups) {
-  const rootValue = group.optionCode
-  const [first, ...rest] = group.entries
-  const labelText = stripTags(first.text)
-  const remaining = rest.map((entry) => stripTags(entry.text))
-  const option = {}
-
-  if (!childGroups.length) {
-    option.value = rootValue
-  }
-
-  if (/<b>/.test(first.text)) {
-    option.label = [{ text: labelText, bold: true }]
-    if (childGroups.length) {
-      option.children = childGroups.map(buildNestedOption)
-    } else if (remaining.length) {
-      option.description = remaining.map((text) => ({ text }))
-    }
     return option
   }
 
-  option.label = [
-    { text: `${labelText}${remaining[0] ?? ""}` },
-    ...remaining.slice(1).map((text) => ({ text })),
-  ]
+  const handleQuestion1F = (question, text) => {
+    question.children ||= []
 
-  return option
-}
+    let childQuestion = question.children.find(item => item.id === '1.F')
 
-function buildChildQuestion(questionId, group) {
-  const promptEntries = group.entries.filter((entry) => !/<checkbox>/.test(entry.text))
-  const checkboxEntries = group.entries.filter((entry) => /<checkbox>/.test(entry.text))
-
-  return {
-    id: `${questionId}.${group.optionCode}`,
-    questionNumber: String(questionId),
-    title: promptEntries.map((entry) => ({ text: stripTags(entry.text) })),
-    visibleWhen: {
-      questionId: String(questionId),
-      operator: "includes",
-      value: "Ac",
-    },
-    options: checkboxEntries.map((entry) => {
-      const text = stripTags(entry.text)
-      const option = {
-        value: group.optionCode,
-        label: [{ text }],
+    if (!childQuestion) {
+      childQuestion = {
+        id: '1.F',
+        questionNumber: '1',
+        title: [],
+        visibleWhen: {
+          questionId: '1',
+          operator: 'includes',
+          value: 'Ac'
+        },
+        options: []
       }
 
-      if (/<input>/.test(entry.text)) {
-        option.input = {
-          type: "text",
-          prefix: "Y:",
+      question.children.push(childQuestion)
+    }
+
+    if (text.includes('<checkbox>是')) {
+      childQuestion.options.push({
+        value: 'F',
+        label: parseRichText(cleanTags(text)),
+        input: {
+          type: 'text',
+          prefix: 'Y:'
         }
-      } else if (/^否/.test(text)) {
-        option.submitValue = "N"
-      }
+      })
+      return
+    }
 
-      return option
-    }),
+    if (text.includes('<checkbox>否')) {
+      childQuestion.options.push({
+        value: 'F',
+        label: parseRichText(cleanTags(text)),
+        submitValue: 'N'
+      })
+      return
+    }
+
+    childQuestion.title.push(...parseRichText(cleanTags(text)))
   }
-}
 
-function convertResponseToRender(response) {
-  const { sections, questions, answers } = groupTextList(response.textList)
-  const sectionList = sections
-    .sort((a, b) => Number(a.sectionId) - Number(b.sectionId))
-    .map((section) => ({
-      id: `TT_${section.sectionId}`,
-      title: [{ text: stripTags(section.text) }],
-      questions: [],
-    }))
+  const handleAnswer = (key, text) => {
+    const match = key.match(/^AT_(\d+)_([A-Z])(?:_([a-z]))?_/)
+    if (!match) return
 
-  const sectionMap = new Map(sectionList.map((section) => [section.id, section]))
+    const [, questionNumber, optionLetter, subLetter] = match
+    const question = questionMap.get(questionNumber)
+    if (!question) return
 
-  for (const [questionId, questionEntries] of [...questions.entries()].sort(
-    (a, b) => Number(a[0]) - Number(b[0])
-  )) {
-    const question = buildQuestionBase(questionId, questionEntries)
-    const answerEntries = answers.get(questionId) ?? []
+    if (questionNumber === '1' && optionLetter === 'F') {
+      handleQuestion1F(question, text)
+      return
+    }
 
-    if (answerEntries.length) {
-      const optionGroups = buildOptions(answerEntries)
-      const regularGroups = optionGroups.filter(
-        (group) =>
-          !group.optionCode.includes("_") &&
-          !group.entries.some((entry) => /<checkbox>/.test(entry.text))
-      )
-      const childGroups = optionGroups.filter((group) =>
-        group.entries.some((entry) => /<checkbox>/.test(entry.text))
-      )
-      const nestedGroups = optionGroups.filter(
-        (group) =>
-          group.optionCode.includes("_") &&
-          !group.entries.some((entry) => /<checkbox>/.test(entry.text))
-      )
+    if (subLetter) {
+      const parent = getOrCreateOptionGroup(question, optionLetter)
 
-      question.options = regularGroups.map((group) => {
-        const ownChildren = nestedGroups.filter((nested) =>
-          nested.optionCode.startsWith(`${group.optionCode}_`)
-        )
-        return buildRegularOption(group, ownChildren)
+      parent.children ||= []
+      parent.children.push({
+        value: `${optionLetter}${subLetter}`,
+        label: parseRichText(text)
       })
 
-      if (childGroups.length) {
-        question.children = childGroups.map((group) => buildChildQuestion(questionId, group))
+      return
+    }
+
+    let option = question.options.find(item => item.value === optionLetter)
+
+    if (!option) {
+      option = {
+        value: optionLetter,
+        label: []
+      }
+
+      question.options.push(option)
+    }
+
+    if (isOptionTitle(text)) {
+      option.label.push(...parseRichText(text))
+    } else {
+      option.description ||= []
+      option.description.push(...parseRichText(text))
+    }
+  }
+
+  for (const item of response.textList) {
+    const { key, text } = item
+
+    if (!/^(TT|QT|AT)_/.test(key)) continue
+
+    if (key.startsWith('TT_')) {
+      currentSection = {
+        id: key.replace(/_\d+$/, ''),
+        title: parseRichText(text),
+        questions: []
+      }
+
+      questionnaire.sections.push(currentSection)
+      continue
+    }
+
+    if (key.startsWith('QT_')) {
+      const match = key.match(/^QT_(\d+)_/)
+      const questionNumber = match?.[1]
+      if (!questionNumber) continue
+
+      const question = getOrCreateQuestion(questionNumber)
+      if (!question) continue
+
+      if (text.includes('<multiple>')) {
+        question.multiple = true
+      }
+
+      const cleanText = cleanTags(text)
+
+      if (cleanText) {
+        question.title.push(...parseRichText(cleanText))
+      }
+
+      if (text.includes('<input>')) {
+        question.answerNumber = 'A'
+        question.input = {
+          type: 'number',
+          suffix: getInputSuffix(text)
+        }
+
+        delete question.options
+      }
+
+      continue
+    }
+
+    if (key.startsWith('AT_')) {
+      handleAnswer(key, text)
+    }
+  }
+
+  for (const section of questionnaire.sections) {
+    for (const question of section.questions) {
+      if (question.options?.length === 0) {
+        delete question.options
+      }
+
+      for (const option of question.options || []) {
+        if (option.description?.length === 0) {
+          delete option.description
+        }
+
+        if (option.children?.length === 0) {
+          delete option.children
+        }
       }
     }
-
-    const sectionId = `TT_${question.questionNumber}`
-    const section = sectionMap.get(sectionId)
-    if (section) {
-      section.questions.push(question)
-    }
   }
 
-  return {
-    questionnaireId: response.questionnaireId,
-    templateNumber: response.templateNumber,
-    sections: sectionList,
-  }
-}
-
-module.exports = {
-  convertResponseToRender,
+  return questionnaire
 }
